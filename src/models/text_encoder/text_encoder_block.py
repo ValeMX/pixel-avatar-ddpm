@@ -4,7 +4,7 @@ import torch.nn as nn
 
 class TextEncoderBlock(nn.Module):
     """Text Encoder Block class that encodes input text via a multi-head self-attention layer
-        and a feed-forward layer with residual connections.
+    and a feed-forward layer with residual connections.
     """
 
     def __init__(
@@ -61,10 +61,12 @@ class TextEncoderBlock(nn.Module):
         Returns:
             torch.Tensor: A tensor of shape (batch_size, sequence_length, hidden_dimension) representing the encoded text.
         """
-        # 1. Compute multi-head self-attention of the input
+        # 1. Compute multi-head self-attention of the input, ignoring padding tokens (True in padding_mask) as keys
         # Shape before and after this operation:
         # (batch_size, sequence_length, hidden_dimension)
-        attention_output, _ = self.self_attention(x, x, x, need_weights=False)
+        attention_output, _ = self.self_attention(
+            x, x, x, key_padding_mask=padding_mask, need_weights=False
+        )
         # (batch_size, sequence_length, hidden_dimension)
 
         # 2. Add the attention output to its input and apply layer normalization

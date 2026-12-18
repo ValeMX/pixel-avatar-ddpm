@@ -3,12 +3,16 @@ import torch
 
 
 class Scheduler:
-    """Scheduler class for managing the noise addition process during training of a diffusion model.
+    """Scheduler class for managing the forward (noising) and reverse (denoising) processes of a diffusion model.
 
-    This class is responsible for generating the noise schedule and adding noise to the original samples
-    based on the specified timesteps. The noise schedule is defined by the beta values, which are computed
-    between the square roots of the start and end values, then squared. This ensures that the betas are
-    distributed more evenly across the training steps, especially for small values of beta.
+    This class is responsible for generating the noise schedule, adding noise to the original samples
+    during training, and removing noise step by step during inference. Two noise schedules are supported:
+
+    - "linear": a "scaled linear" schedule, where the betas are linearly spaced between the square roots
+      of beta_start and beta_end and then squared. Compared to a plain linear schedule, this keeps the
+      betas smaller for the early timesteps and leaves slightly more signal at the final timestep.
+    - "cosine": the cosine schedule from Nichol & Dhariwal (2021), where alpha_cumprod follows a squared
+      cosine curve and the betas are derived from it and clipped to beta_max.
     """
 
     def __init__(
@@ -29,7 +33,7 @@ class Scheduler:
             beta_start (float): The starting value of beta for the noise schedule. Default is 1e-4.
             beta_end (float): The ending value of beta for the noise schedule. Default is 0.02.
             beta_max (float): The maximum value of beta for the cosine noise schedule. Default is 0.999.
-            type (str): The type of noise schedule to use. Default is "linear".
+            type (str): The type of noise schedule to use, either "linear" (scaled linear) or "cosine". Default is "linear".
             s (float): The value of s for the cosine noise schedule. Default is 0.008.
         """
         self.generator = generator
@@ -41,9 +45,9 @@ class Scheduler:
         self.s = s
 
         if self.type == "linear":
-            # Betas are computed between the square roots of the start and end values, then squared.
-            # This is done to ensure that the betas are distributed more evenly
-            # across the training steps, especially for small values of beta.
+            # Scaled linear schedule: betas are linearly spaced between the square roots
+            # of the start and end values, then squared. This keeps the betas smaller
+            # in the early timesteps compared to a plain linear schedule.
             self.betas = (
                 torch.linspace(
                     beta_start**0.5, beta_end**0.5, training_steps, dtype=torch.float32
@@ -54,6 +58,8 @@ class Scheduler:
             self.alphas = 1.0 - self.betas
             self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
         elif self.type == "cosine":
+            # Cosine schedule: alpha_cumprod(t) = f(t) / f(0), with f(t) = cos^2(((t/T + s) / (1 + s)) * pi/2).
+            # The betas are then recovered as beta_t = 1 - alpha_cumprod(t) / alpha_cumprod(t-1).
             steps = training_steps + 1
             t = (
                 torch.linspace(0, training_steps, steps, dtype=torch.float32)
@@ -64,14 +70,16 @@ class Scheduler:
             alphas_cumprod = f_t / f_t[0]
             betas = 1.0 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
 
-            # Applica il clip per evitare instabilità numeriche quando t -> T
+            # Clip the betas to avoid numerical instability as t -> T, then recompute
+            # alphas_cumprod from the clipped betas so that they stay consistent.
             self.betas = torch.clamp(betas, max=beta_max).to(torch.float32)
             self.alphas = 1.0 - self.betas
             self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
 
         self.one = torch.tensor(1.0)
 
-        # Timesteps sequence tensor for denoising (training_steps -> 0)
+        # Default timesteps sequence for denoising (training_steps - 1 -> 0).
+        # It can be replaced by a shorter sequence with set_inference_timesteps.
         self.timesteps = torch.from_numpy(np.arange(0, training_steps)[::-1].copy())
 
     def add_noise(
@@ -135,26 +143,30 @@ class Scheduler:
         predicted_noise: torch.Tensor,
     ) -> torch.Tensor:
         """
-        Removes noise from the noisy sample based on the specified timestep and predicted noise.
+        Performs one reverse diffusion step, from x_t to x_prev, given the noise predicted by the model.
 
-        In order to remove noise from the noisy sample, we first compute the predicted original sample (x_0)
-        from the noisy sample and the predicted noise. Then, we compute the predicted previous sample (x_t-1)
-        by sampling from a normal distribution with mean µ_t and variance σ_t^2,
-        where µ_t is a weighted average of the predicted original sample and the current sample,
-        and σ_t^2 is a weighted average of the variances for the current and previous timesteps.
+        First, the predicted original sample (x_0) is computed from the noisy sample and the predicted noise.
+        Then, the previous sample (x_prev) is drawn from the posterior q(x_prev | x_t, x_0), a normal
+        distribution with mean µ_t and variance σ_t^2, where µ_t is a weighted combination of the predicted
+        original sample and the current sample, and σ_t^2 = (1 - alpha_cumprod_prev) / (1 - alpha_cumprod_t) * beta_t.
+        Here x_prev is the sample at the previous timestep in self.timesteps, which may be more than one
+        training step away when fewer inference steps are used: alpha_t and beta_t are therefore computed
+        from the ratio of the cumulative products of the two timesteps.
 
         Args:
-            timestep (int): The timestep at which to remove noise.
-            noisy_sample (torch.Tensor): The noisy sample from which noise will be removed.
-            predicted_noise (torch.Tensor): The predicted noise to be subtracted from the noisy samples.
+            timestep (int): The current timestep t (must belong to self.timesteps).
+            noisy_sample (torch.Tensor): The noisy sample x_t.
+            predicted_noise (torch.Tensor): The noise predicted by the model for x_t.
 
         Returns:
-            torch.Tensor: The denoised sample.
+            torch.Tensor: The sample at the previous timestep (x_prev).
         """
         t = timestep
         prev_t = self._get_previous_timestep(t)
 
-        # 1. Compute the cumulative products of alphas and betas for the current and previous timesteps.
+        # 1. Retrieve the cumulative products of alphas for the current and previous timesteps
+        # (alpha_cumprod_prev = 1 when there is no previous timestep), and derive alpha_t and beta_t
+        # for the step from t to prev_t.
         alphas_cumprod = self.alphas_cumprod.to(
             device=noisy_sample.device, dtype=noisy_sample.dtype
         )
@@ -179,16 +191,16 @@ class Scheduler:
             noisy_sample - (beta_cumprod_t**0.5) * predicted_noise
         ) / (alpha_cumprod_t**0.5)
 
-        # Clamp the predicted original sample to the range [-1, 1] to avoid numerical instability during training.
-        # This is important because the predicted original sample can sometimes exceed this range due to noise,
-        # which can lead to issues during the denoising process. Clamping ensures that the values remain within a valid range.
+        # Clamp the predicted original sample to [-1, 1], the range in which the images are normalized.
+        # At high timesteps, the division by sqrt(alpha_cumprod_t) can amplify errors in the predicted noise
+        # and push x_0 outside the valid range; clamping keeps the sampling process stable.
         pred_original_sample = pred_original_sample.clamp(-1.0, 1.0)
 
-        # 3. Compute the mean (µ_t) for the predicted previous sample (x_t-1).
-        # Knowing that the formula for the mean (µ_t) is:
+        # 3. Compute the mean (µ_t) of the posterior for the previous sample (x_prev).
+        # The formula for the mean (µ_t) is:
         # µ_t = pred_original_sample_coeff * x_0 + current_sample_coeff * x_t
 
-        # The coefficients for the predicted original sample is:
+        # The coefficient for the predicted original sample is:
         # pred_original_sample_coeff = (sqrt(alpha_cumprod_t_prev) * beta_t) / beta_cumprod_t
         pred_original_sample_coeff = (
             alpha_cumprod_t_prev ** (0.5) * current_beta_t / beta_cumprod_t
@@ -200,30 +212,27 @@ class Scheduler:
             current_alpha_t ** (0.5) * (1 - alpha_cumprod_t_prev) / beta_cumprod_t
         )
 
-        # Now the mean (µ_t) for the predicted previous sample (x_t-1) can be computed as:
-        # µ_t = pred_original_sample_coeff * x_0 + current_sample_coeff * x_t
+        # Compute the mean (µ_t) of the posterior for the previous sample (x_prev).
         pred_prev_sample = (
             pred_original_sample_coeff * pred_original_sample
             + current_sample_coeff * noisy_sample
         )
 
-        # 4. Compute the variance (σ_t^2) for the predicted previous sample (x_t-1).
-        # Knowing that the formula for the variance (σ_t^2) is:
+        # 4. Compute the variance (σ_t^2) of the posterior for the previous sample (x_prev).
+        # The formula for the variance (σ_t^2) is:
         # σ_t^2 = (1 - alpha_cumprod_t_prev) / (1 - alpha_cumprod_t) * beta_t
-        # Note: We only add noise from variance if we are not at the last timestep (t = 0).
+        # Note: noise is added only if we are not at the last timestep (t = 0),
+        # so that the final output is the predicted mean without extra noise.
         variance = 0
         if t > 0:
             variance = (1 - alpha_cumprod_t_prev) / beta_cumprod_t * current_beta_t
 
-            # Clamp to avoid numerical instability.
+            # Clamp the variance to a small positive value to avoid numerical instability.
             variance = torch.clamp(variance, min=1e-20)
             # Compute the standard deviation (σ_t) from the variance (σ_t^2).
             variance **= 0.5
 
-            # Generate noise and scale it by the computed standard deviation (σ_t)
-            # to add to the mean (µ_t) for the predicted previous sample (x_t-1).
-            # The noise is generated only if we are not at the last timestep (t = 0)
-            # to avoid adding noise to the final output.
+            # Sample standard Gaussian noise, to be scaled by the standard deviation (σ_t).
             noise = torch.randn(
                 predicted_noise.shape,
                 generator=self.generator,
@@ -231,12 +240,11 @@ class Scheduler:
                 dtype=predicted_noise.dtype,
             )
 
-            # Scale the generated noise by the computed standard deviation (σ_t) to obtain the variance term.
+            # Scale the noise by the standard deviation (σ_t) to obtain the stochastic term σ_t * noise.
             variance = variance * noise
 
-        # Compute the predicted previous sample (x_t-1) by adding the standard deviation term (σ_t) to the mean (µ_t).
-        # Knowing that the formula for the predicted previous sample (x_t-1) is:
-        # x_t-1 = µ_t + σ_t * noise
+        # Compute the previous sample (x_prev) by adding the stochastic term to the mean (µ_t):
+        # x_prev = µ_t + σ_t * noise
         pred_prev_sample = pred_prev_sample + variance
 
         return pred_prev_sample
@@ -244,13 +252,13 @@ class Scheduler:
     def set_inference_timesteps(self, inference_steps: int = 50) -> None:
         """Set the timesteps for inference based on the specified number of inference steps.
 
-        During inference, the model will use a reduced number of timesteps compared to training.
-        This method computes the appropriate timesteps for inference by determining the step ratio
-        between training and inference steps, and then generating a sequence of timesteps ù
-        that are evenly spaced across the training steps.
+        During inference, the model can use fewer timesteps than during training.
+        This method generates a decreasing sequence of inference_steps timesteps, evenly spaced
+        between training_steps - 1 and 0 and rounded to the nearest integer.
 
         Args:
-            inference_steps (int): The number of inference steps to use for denoising. Default is 50.
+            inference_steps (int): The number of inference steps to use for denoising. It should not
+                exceed training_steps, otherwise rounding produces duplicate timesteps. Default is 50.
         """
 
         self.inference_steps = inference_steps
@@ -280,15 +288,14 @@ class Scheduler:
     def _get_previous_timestep(self, timestep: int) -> int:
         """Get the previous timestep for the given timestep during inference.
 
-        This method computes the previous timestep based on the current timestep and the ratio of
-        training steps to inference steps. It ensures that the previous timestep is correctly calculated
-        for the denoising process during inference.
+        This method looks up the current timestep in self.timesteps and returns the one that follows it
+        in the denoising sequence (i.e. the next, smaller timestep).
 
         Args:
-            timestep (int): The current timestep.
+            timestep (int): The current timestep (must belong to self.timesteps).
 
         Returns:
-            int: The previous timestep.
+            int: The previous timestep, or -1 if the current timestep is the last one in the sequence.
         """
         t = timestep
         indices = (self.timesteps == t).nonzero(as_tuple=True)[0]

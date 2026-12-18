@@ -5,10 +5,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(PROJECT_ROOT))
 
 import math
-import os
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import tqdm
 import yaml
 

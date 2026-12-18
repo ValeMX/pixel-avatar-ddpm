@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as f
 
 
 class ResidualBlock(nn.Module):
@@ -16,8 +15,9 @@ class ResidualBlock(nn.Module):
         3. Project the time embedding onto the tensor dimension.
         4. Add the time embedding to the tensor.
         5. Normalize and activate the tensor.
-        6. Apply the second convolution to the activated tensor.
-        7. Add the residual connection to the output tensor.
+        6. Apply dropout to the activated tensor.
+        7. Apply the second convolution to the tensor.
+        8. Add the residual connection to the output tensor.
     """
 
     def __init__(
@@ -117,11 +117,11 @@ class ResidualBlock(nn.Module):
         # (batch_size, time_embedding_dimension)
         t_emb = self.time_encoder(time_embeddings)
         t_emb = t_emb.unsqueeze(-1).unsqueeze(-1)
-        # (batch_size, output_channels, height, width)
+        # (batch_size, output_channels, 1, 1)
 
         # 4. Add the time embedding to the feature map via broadcasting.
         # Shape before and after this operation:
-        # (batch_size, output_channels, height, width)
+        # (batch_size, output_channels, height, width) + (batch_size, output_channels, 1, 1)
         x = x + t_emb
         # (batch_size, output_channels, height, width)
 

@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 from .residual_block import ResidualBlock
@@ -12,20 +13,24 @@ class ResNetLayer(nn.Sequential):
     pass time embeddings to the ResNet blocks and text embeddings to the Attention blocks.
     """
 
-    def forward(self, input, *args):
+    def forward(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self,
+        x: torch.Tensor,
+        time_embedding: torch.Tensor,
+        text_embedding: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Forward pass through the ResNet layer.
 
         Args:
-            input: Input tensor of shape (batch_size, channels, height, width).
-            *args: Time embedding, text embedding and text mask (optional).
+            x (torch.Tensor): Input tensor of shape (batch_size, channels, height, width).
+            time_embedding (torch.Tensor): Time embedding passed to the ResNet blocks.
+            text_embedding (torch.Tensor): Text embedding passed to the Attention blocks.
+            text_mask (torch.Tensor, optional): Padding mask for the text embedding. Default is None.
 
         Returns:
-            Output tensor after processing through the ResNet layer.
+            torch.Tensor: Output tensor after processing through the ResNet layer.
         """
-        time_embedding = args[0]
-        text_embedding = args[1]
-        text_mask = args[2] if len(args) > 2 else None
-        x = input
         for block in self:
             if isinstance(block, ResidualBlock):
                 x = block(x, time_embedding)
